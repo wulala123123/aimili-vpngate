@@ -347,7 +347,20 @@ def read_nodes() -> list[dict[str, Any]]:
     raw = read_json(NODES_FILE, [])
     if not isinstance(raw, list):
         return []
-    return [item for item in raw if isinstance(item, dict)]
+    nodes = [item for item in raw if isinstance(item, dict)]
+    for item in nodes:
+        item.setdefault("owner", "")
+        item.setdefault("asn", "")
+        item.setdefault("as_name", "")
+        item.setdefault("location", "")
+        item.setdefault("ip_type", "")
+        item.setdefault("quality", "")
+        item.setdefault("ip_confidence", 0)
+        if not isinstance(item.get("ip_reasons"), list):
+            item["ip_reasons"] = []
+        if not isinstance(item.get("ip_sources"), list):
+            item["ip_sources"] = []
+    return nodes
 
 def get_state() -> dict[str, Any]:
     global active_openvpn_node_id, is_connecting
@@ -365,6 +378,7 @@ def get_state() -> dict[str, Any]:
     state.setdefault("last_fetch_status", "not_started")
     state.setdefault("last_check_message", "")
     state.setdefault("blacklisted_nodes", 0)
+    state.setdefault("proxy_ip_info", {})
     
     # Pre-populate settings inputs in UI
     ui_cfg = load_ui_config()
@@ -402,6 +416,10 @@ def clear_active_connection_state(message: str) -> None:
         is_connecting=False,
         active_node_latency="无活动连接",
         last_check_message=message,
+        proxy_ok=False,
+        proxy_ip="-",
+        proxy_ip_info={},
+        proxy_latency_ms=0,
     )
 
 def parse_int(value: Any) -> int:
@@ -726,6 +744,9 @@ def row_to_node(row: dict[str, str], config_text: str) -> dict[str, Any]:
         "location": "",
         "ip_type": "",
         "quality": "",
+        "ip_confidence": 0,
+        "ip_reasons": [],
+        "ip_sources": [],
         "latency_ms": 0,
         "config_file": str(config_path),
         "config_text": config_text,
@@ -1375,6 +1396,9 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
         "location": "",
         "ip_type": "",
         "quality": "",
+        "ip_confidence": 0,
+        "ip_reasons": [],
+        "ip_sources": [],
     }
     if ok:
         vpn_utils.enrich_ip_info([temp_node])
@@ -1394,6 +1418,9 @@ def test_node_by_id(node_id: str) -> dict[str, Any]:
                 node["location"] = temp_node["location"]
                 node["ip_type"] = temp_node["ip_type"]
                 node["quality"] = temp_node["quality"]
+                node["ip_confidence"] = temp_node.get("ip_confidence", 0)
+                node["ip_reasons"] = temp_node.get("ip_reasons", [])
+                node["ip_sources"] = temp_node.get("ip_sources", [])
             
             sorted_nodes = sort_all_nodes(nodes)
             write_json(NODES_FILE, sorted_nodes)
@@ -1439,6 +1466,9 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
                 "location": "",
                 "ip_type": "",
                 "quality": "",
+                "ip_confidence": 0,
+                "ip_reasons": [],
+                "ip_sources": [],
             }
             
         latency = vpn_utils.ping_latency_ms(h, p, fallback_ping)
@@ -1471,6 +1501,9 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
             "location": "",
             "ip_type": "",
             "quality": "",
+            "ip_confidence": 0,
+            "ip_reasons": [],
+            "ip_sources": [],
         }
         return temp_node
 
@@ -1488,7 +1521,16 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
                     "id": nid,
                     "probe_status": "unavailable",
                     "probe_message": f"Test exception: {e}",
-                    "latency_ms": 0
+                    "latency_ms": 0,
+                    "owner": "",
+                    "asn": "",
+                    "as_name": "",
+                    "location": "",
+                    "ip_type": "",
+                    "quality": "",
+                    "ip_confidence": 0,
+                    "ip_reasons": [],
+                    "ip_sources": [],
                 }
             with lock:
                 current_nodes = read_nodes()
@@ -1682,6 +1724,7 @@ def connect_node(node_id: str) -> str:
             set_state(
                 proxy_ok=True,
                 proxy_ip=res["ip"],
+                proxy_ip_info=res.get("ip_info", {}),
                 proxy_latency_ms=res["latency_ms"],
                 proxy_error=""
             )
@@ -1689,6 +1732,7 @@ def connect_node(node_id: str) -> str:
             set_state(
                 proxy_ok=False,
                 proxy_ip="-",
+                proxy_ip_info={},
                 proxy_latency_ms=0,
                 proxy_error=res.get("error", "未知错误")
             )
@@ -3221,7 +3265,7 @@ INDEX_HTML = r"""<!doctype html>
     </select>
     <select id="ip_type_filter">
       <option value="">所有IP类型</option>
-      <option value="residential">住宅IP</option>
+      <option value="residential">疑似住宅IP</option>
       <option value="hosting">机房IP</option>
     </select>
     <button id="btn_favorites" class="toolbar-btn" type="button" onclick="toggleFavoritesView()" style="margin-left: auto; height: 42px; gap: 6px;">
@@ -3391,15 +3435,15 @@ INDEX_HTML = r"""<!doctype html>
             <div class="option-group" id="routing_ip_type_group">
               <div class="option-card active" data-value="all" onclick="setRoutingIpType('all')">
                 <div class="option-card-title">所有IP</div>
-                <div class="option-card-desc">机房 + 住宅</div>
+                <div class="option-card-desc">住宅/移动/机房</div>
               </div>
               <div class="option-card" data-value="residential" onclick="setRoutingIpType('residential')">
-                <div class="option-card-title">住宅IP</div>
-                <div class="option-card-desc">静态家宽</div>
+                <div class="option-card-title">疑似住宅IP</div>
+                <div class="option-card-desc">住宅 + 移动网</div>
               </div>
               <div class="option-card" data-value="hosting" onclick="setRoutingIpType('hosting')">
                 <div class="option-card-title">机房IP</div>
-                <div class="option-card-desc">普通机房</div>
+                <div class="option-card-desc">机房 + 代理风险</div>
               </div>
             </div>
           </div>
@@ -3588,9 +3632,49 @@ const translateQuality = q => {
 };
 
 const translateIpType = t => {
-  const dict = {"residential": "住宅 IP", "hosting": "机房 IP", "mobile": "移动网", "proxy": "代理 IP"};
+  const dict = {"residential": "疑似住宅 IP", "hosting": "机房 IP", "mobile": "移动网", "proxy": "代理风险 IP", "unknown": "未知"};
   return dict[t] || t || "-";
 };
+
+function ipTypeBaseLabel(info) {
+  if (typeof info === "string") info = { ip_type: info };
+  info = info || {};
+  if (info.quality === "proxy") return "代理风险";
+  if (info.ip_type === "mobile" || info.quality === "mobile") return "移动网";
+  if (info.ip_type === "hosting" || info.quality === "datacenter") return "机房";
+  if (info.ip_type === "residential") return "疑似住宅";
+  return "未知";
+}
+
+function formatIpTypeLabel(info) {
+  const label = ipTypeBaseLabel(info);
+  const confidence = Number((info || {}).ip_confidence || 0);
+  if (label === "未知" || !confidence) return label;
+  return `${label} ${Math.max(0, Math.min(100, Math.round(confidence)))}%`;
+}
+
+function formatIpSource(source) {
+  if (!source) return "";
+  if (typeof source === "string") return source;
+  const name = source.name || "";
+  const ts = Number(source.ts || 0);
+  if (!name) return "";
+  return ts ? `${name} ${new Date(ts * 1000).toLocaleString()}` : name;
+}
+
+function ipInfoTitle(info) {
+  if (!info) return "暂无 IP 情报";
+  const lines = [`类型: ${formatIpTypeLabel(info)}`];
+  const asLine = [info.asn, info.as_name].filter(Boolean).join(" ");
+  if (asLine) lines.push(`ASN: ${asLine}`);
+  if (info.owner) lines.push(`运营主体: ${info.owner}`);
+  if (info.location) lines.push(`位置: ${info.location}`);
+  const reasons = Array.isArray(info.ip_reasons) ? info.ip_reasons.filter(Boolean) : [];
+  if (reasons.length) lines.push(`原因: ${reasons.join(", ")}`);
+  const sources = Array.isArray(info.ip_sources) ? info.ip_sources.map(formatIpSource).filter(Boolean) : [];
+  if (sources.length) lines.push(`数据源: ${sources.join(", ")}`);
+  return lines.join("\n");
+}
 
 const translateCountry = c => {
   const dict = {
@@ -3775,6 +3859,10 @@ function render(){
     const latencyClass = getLatencyClass(activeNode.latency_ms);
     const latencyText = activeNode.latency_ms ? `<span class="latency-val ${latencyClass}">${activeNode.latency_ms} ms</span>` : "-";
     const displayLocation = activeNode.location || translateCountry(activeNode.country) || "-";
+    const exitIpInfo = state.proxy_ip_info && Object.keys(state.proxy_ip_info).length ? state.proxy_ip_info : activeNode;
+    const exitIpText = state.proxy_ip && state.proxy_ip !== "-" ? state.proxy_ip : (activeNode.ip || activeNode.remote_host || "-");
+    const exitTypeLabel = formatIpTypeLabel(exitIpInfo);
+    const exitTitle = ipInfoTitle(exitIpInfo);
     activeCardContainer.innerHTML = `
       <div class="active-card">
         <div class="active-card-info">
@@ -3792,8 +3880,9 @@ function render(){
             <div class="active-card-meta" style="margin-top: 4px;">
               <span>物理位置: <strong>${esc(displayLocation)}</strong></span>
               <span style="margin-left: 12px;">延时: <strong>${latencyText}</strong></span>
-              <span style="margin-left: 12px;">运营主体: <strong>${esc(activeNode.owner || activeNode.as_name || "-")}</strong></span>
-              <span style="margin-left: 12px;">IP 类型: <strong>${esc(translateIpType(activeNode.ip_type))}</strong></span>
+              <span style="margin-left: 12px;">出口 IP: <strong>${esc(exitIpText)}</strong></span>
+              <span style="margin-left: 12px;">运营主体: <strong>${esc(exitIpInfo.owner || exitIpInfo.as_name || activeNode.owner || activeNode.as_name || "-")}</strong></span>
+              <span style="margin-left: 12px;" title="${esc(exitTitle)}">出口类型: <strong>${esc(exitTypeLabel)}</strong></span>
             </div>
           </div>
         </div>
@@ -3830,9 +3919,9 @@ function render(){
   if ($("active")) $("active").textContent = activeNode ? 1 : 0; 
   
   const statusMessage = state.last_check_message || "";
-  const activeNodeInfo = activeNode ? `<span class="badge available" style="margin-left:8px; padding:2px 8px;">${esc(translateCountry(activeNode.country))} (${activeNode.id})</span>` : `<span class="badge unavailable" style="margin-left:8px; padding:2px 8px;">无</span>`;
+  const activeNodeInfo = activeNode ? `<span class="badge available" style="margin-left:8px; padding:2px 8px;">${esc(translateCountry(activeNode.country))} (${esc(activeNode.id)})</span>` : `<span class="badge unavailable" style="margin-left:8px; padding:2px 8px;">无</span>`;
   const localProxy = state.local_proxy || `http://127.0.0.1:${state.proxy_port || 7928}`;
-  if ($("status")) { $("status").innerHTML=`<span class="status-dot"></span>HTTP 代理本地接口：${localProxy} | 活动节点：${activeNodeInfo} | 状态：${statusMessage}`; }
+  if ($("status")) { $("status").innerHTML=`<span class="status-dot"></span>HTTP 代理本地接口：${esc(localProxy)} | 活动节点：${activeNodeInfo} | 状态：${esc(statusMessage)}`; }
   
   // Update proxy test status card based on background checks
   const pBadge = $("proxy_status_badge");
@@ -3863,18 +3952,25 @@ function render(){
         pBadge.className = "badge available";
         pBadge.textContent = "可用";
         pIpVal.textContent = state.proxy_ip || "-";
+        const proxyInfo = state.proxy_ip_info || {};
+        const proxyTypeLabel = formatIpTypeLabel(proxyInfo);
+        const proxyTitle = ipInfoTitle(proxyInfo);
+        pIpVal.title = proxyTitle;
         const latencyClass = getLatencyClass(state.proxy_latency_ms);
-        pLatVal.innerHTML = `<span class="latency-val ${latencyClass}" style="margin-left:8px;">${state.proxy_latency_ms} ms</span>`;
+        const typeBadge = proxyTypeLabel && proxyTypeLabel !== "未知" ? `<span class="badge" style="margin-left:8px; padding:2px 8px;" title="${esc(proxyTitle)}">${esc(proxyTypeLabel)}</span>` : "";
+        pLatVal.innerHTML = `<span class="latency-val ${latencyClass}" style="margin-left:8px;">${state.proxy_latency_ms} ms</span>${typeBadge}`;
       } else {
         pBadge.className = "badge unavailable";
         pBadge.textContent = "不可用";
         pIpVal.textContent = "-";
+        pIpVal.removeAttribute("title");
         pLatVal.innerHTML = `<span class="latency-val latency-poor" style="margin-left:8px; font-size:11px; max-width: 450px; display: inline-block; white-space: normal; line-height: 1.4; text-align: left;" title="${esc(state.proxy_error)}">${esc(state.proxy_error || "连接失败")}</span>`;
       }
     } else {
       pBadge.className = "badge not_checked";
       pBadge.textContent = "未检测";
       pIpVal.textContent = "-";
+      pIpVal.removeAttribute("title");
       if (state.last_check_message) {
         pLatVal.innerHTML = `<span style="color: var(--text-secondary); font-size: 12px;">${esc(state.last_check_message)}</span>`;
       } else {
@@ -3908,6 +4004,8 @@ function render(){
       const latencyClass = getLatencyClass(n.latency_ms);
       const latencyText = n.latency_ms ? `<span class="latency-val ${latencyClass}">${n.latency_ms} ms</span>` : "-";
       const displayLocation = n.location || translateCountry(n.country) || "-";
+      const ipTypeLabel = formatIpTypeLabel(n);
+      const ipTypeTitle = ipInfoTitle(n);
       
       const isTesting = testingNodeIds.has(n.id) || n.probe_status === "testing";
       const testSpinner = `<svg style="animation: spin 1s linear infinite; width: 12px; height: 12px; display: inline-block; margin-right: 4px; vertical-align: middle;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-opacity="0.2" fill="none"></circle><path d="M4 12a8 8 0 018-8" stroke="currentColor" fill="none"></path></svg>`;
@@ -3932,7 +4030,7 @@ function render(){
         <td class="mono" style="white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis;" title="${esc(n.ip||n.remote_host)}:${n.remote_port||""}">${esc(n.ip||n.remote_host)}:${n.remote_port||""}</td>
         <td style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${esc(displayLocation)}">${esc(displayLocation)}</td>
         <td style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${esc(n.owner||n.as_name||"-")}">${esc(n.owner||n.as_name||"-")}</td>
-        <td style="white-space: nowrap; max-width: 110px; overflow: hidden; text-overflow: ellipsis;" title="${esc(translateIpType(n.ip_type))}">${esc(translateIpType(n.ip_type))}</td>
+        <td style="white-space: nowrap; max-width: 130px; overflow: hidden; text-overflow: ellipsis;" title="${esc(ipTypeTitle)}">${esc(ipTypeLabel)}</td>
         <td>
           <div class="table-actions">
             ${favBtn}
@@ -4888,6 +4986,18 @@ def check_proxy_health() -> dict[str, Any]:
         }
 
     # 3. 使用 curl 通过本地 SOCKS5 代理接口测试 IP 与实际延迟
+    def _attach_ip_info(result: dict[str, Any]) -> dict[str, Any]:
+        ip = str(result.get("ip") or "").strip()
+        if not ip:
+            result["ip_info"] = {}
+            return result
+        try:
+            result["ip_info"] = vpn_utils.lookup_ip_info(ip)
+        except Exception as exc:
+            result["ip_info"] = {}
+            print(f"[check_proxy_health] 出口 IP 类型检测失败: {exc}", flush=True)
+        return result
+
     def _curl_check_ip(url: str) -> dict[str, Any] | None:
         proxy_hosts = []
         if LOCAL_PROXY_HOST == "::":
@@ -4922,7 +5032,7 @@ def check_proxy_health() -> dict[str, Any]:
                             total_time_str, http_code = time_info
                             if http_code == "200" and ip:
                                 latency_ms = int(float(total_time_str) * 1000)
-                                return {"ok": True, "ip": ip, "latency_ms": latency_ms}
+                                return _attach_ip_info({"ok": True, "ip": ip, "latency_ms": latency_ms})
             except Exception:
                 pass
         return None
@@ -4987,6 +5097,7 @@ def background_proxy_checker() -> None:
                 set_state(
                     proxy_ok=True,
                     proxy_ip=res["ip"],
+                    proxy_ip_info=res.get("ip_info", {}),
                     proxy_latency_ms=res["latency_ms"],
                     proxy_error=""
                 )
@@ -4999,6 +5110,7 @@ def background_proxy_checker() -> None:
                 set_state(
                     proxy_ok=False,
                     proxy_ip="-",
+                    proxy_ip_info={},
                     proxy_latency_ms=0,
                     proxy_error=error_msg
                 )
@@ -5653,7 +5765,15 @@ class Handler(BaseHTTPRequestHandler):
                 global last_active_ping_time, last_active_latency
                 last_active_ping_time = 0.0
                 last_active_latency = 0
-                set_state(active_openvpn_node_id="", last_check_message="手动断开连接", active_node_latency="无活动连接")
+                set_state(
+                    active_openvpn_node_id="",
+                    last_check_message="手动断开连接",
+                    active_node_latency="无活动连接",
+                    proxy_ok=False,
+                    proxy_ip="-",
+                    proxy_ip_info={},
+                    proxy_latency_ms=0,
+                )
                 self.send_json({"ok": True})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -5698,6 +5818,7 @@ class Handler(BaseHTTPRequestHandler):
                     set_state(
                         proxy_ok=True,
                         proxy_ip=result["ip"],
+                        proxy_ip_info=result.get("ip_info", {}),
                         proxy_latency_ms=result["latency_ms"],
                         proxy_error=""
                     )
@@ -5705,6 +5826,7 @@ class Handler(BaseHTTPRequestHandler):
                     set_state(
                         proxy_ok=False,
                         proxy_ip="-",
+                        proxy_ip_info={},
                         proxy_latency_ms=0,
                         proxy_error=result.get("error", "未知错误")
                     )
@@ -5758,6 +5880,7 @@ def main() -> None:
             "is_connecting": True,
             "active_node_latency": "正在准备",
             "blacklisted_nodes": 0,
+            "proxy_ip_info": {},
         },
     )
     threading.Thread(target=proxy_server.start_proxy_server, args=(LOCAL_PROXY_HOST, LOCAL_PROXY_PORT), daemon=True).start()
