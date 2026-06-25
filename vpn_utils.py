@@ -17,6 +17,35 @@ DATA_DIR = Path(os.environ["VPNGATE_DATA_DIR"]).resolve() if os.environ.get("VPN
 IP_CACHE_FILE = DATA_DIR / "ip_cache.json"
 
 ip_cache_lock = threading.RLock()
+IP_INFO_CACHE_TTL_SECONDS = 7 * 24 * 3600
+IP_INFO_FIELDS = [
+    "owner",
+    "asn",
+    "as_name",
+    "location",
+    "ip_type",
+    "quality",
+    "ip_confidence",
+    "ip_reasons",
+    "ip_sources",
+]
+
+CLOUD_KEYWORDS = (
+    "amazon", "aws", "google cloud", "microsoft", "azure", "oracle", "digitalocean",
+    "vultr", "linode", "akamai", "ovh", "hetzner", "contabo", "leaseweb", "colo",
+    "colocation", "hosting", "cloud", "datacenter", "data center", "server", "vps",
+    "cdn", "cloudflare", "fastly", "gcore", "choopa", "m247", "dedicated", "quadranet",
+)
+MOBILE_KEYWORDS = (
+    "mobile", "wireless", "cellular", "lte", "5g", "4g", "vodafone", "t-mobile",
+    "softbank mobile", "kddi mobile", "docomo", "orange mobile",
+)
+RESIDENTIAL_KEYWORDS = (
+    "telecom", "communications", "broadband", "cable", "fiber", "fibre", "dsl",
+    "residential", "internet service provider", " isp", "verizon", "comcast",
+    "spectrum", "charter", "cox", "at&t", "bt", "ntt", "kddi", "softbank",
+    "telefonica", "deutsche telekom", "chunghwa", "sk broadband", "korea telecom",
+)
 
 COUNTRY_TRANSLATIONS = {
     "Japan": "日本",
@@ -376,107 +405,354 @@ def save_ip_cache(cache: dict[str, dict[str, Any]]) -> None:
         except Exception:
             pass
 
-def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
-    # 1. Read cache thread-safely
-    with ip_cache_lock:
-        cache = load_ip_cache()
-
-    ips_to_query = []
-    now = time.time()
-
-    for node in nodes:
-        ip = node.get("ip") or node.get("remote_host")
-        if not ip:
+def _first_text(*values: Any) -> str:
+    for value in values:
+        if value is None:
             continue
-        if ip in cache and now - cache[ip].get("cached_at", 0) < 7 * 24 * 3600:
-            cached = cache[ip]
-            node["owner"] = cached.get("owner", "")
-            node["asn"] = cached.get("asn", "")
-            node["as_name"] = cached.get("as_name", "")
-            node["location"] = cached.get("location", "")
-            node["ip_type"] = cached.get("ip_type", "")
-            node["quality"] = cached.get("quality", "")
+        text = str(value).strip()
+        if text:
+            return text
+    return ""
+
+def _dedupe(values: list[str]) -> list[str]:
+    seen = set()
+    result = []
+    for value in values:
+        text = str(value or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        result.append(text)
+    return result
+
+def _contains_any(text: str, keywords: tuple[str, ...]) -> str:
+    lower = text.lower()
+    for keyword in keywords:
+        if keyword in lower:
+            return keyword
+    return ""
+
+def _normalize_ip_info_entry(entry: dict[str, Any] | None, now: float | None = None) -> dict[str, Any]:
+    entry = entry if isinstance(entry, dict) else {}
+    cached_at = float(entry.get("cached_at", now or time.time()) or (now or time.time()))
+    ip_type = str(entry.get("ip_type") or "unknown")
+    quality = str(entry.get("quality") or "unknown")
+
+    if ip_type not in ("residential", "mobile", "hosting", "unknown"):
+        ip_type = "unknown"
+    if quality not in ("normal", "mobile", "datacenter", "proxy", "unknown"):
+        quality = "unknown"
+
+    confidence = _safe_int(entry.get("ip_confidence"), 0)
+    if confidence <= 0:
+        if quality == "proxy":
+            confidence = 86
+        elif quality == "datacenter" or ip_type == "hosting":
+            confidence = 78
+        elif quality == "mobile" or ip_type == "mobile":
+            confidence = 76
+        elif ip_type == "residential":
+            confidence = 55
         else:
-            if ip not in ips_to_query:
-                ips_to_query.append(ip)
+            confidence = 25
+    confidence = max(0, min(100, confidence))
 
-    if not ips_to_query:
-        return
+    reasons = entry.get("ip_reasons")
+    if not isinstance(reasons, list):
+        reasons = []
+    reasons = _dedupe([str(item) for item in reasons])
+    if not reasons and ip_type != "unknown":
+        reasons = [f"legacy-cache:{ip_type}/{quality}"]
 
-    # 2. Perform HTTP query outside lock
-    new_entries = {}
+    sources = entry.get("ip_sources")
+    if not isinstance(sources, list):
+        sources = []
+    normalized_sources = []
+    for source in sources:
+        if isinstance(source, dict):
+            name = str(source.get("name") or "").strip()
+            if name:
+                normalized_sources.append({"name": name, "ts": _safe_int(source.get("ts"), int(cached_at))})
+        elif source:
+            normalized_sources.append({"name": str(source), "ts": int(cached_at)})
+    if not normalized_sources and ip_type != "unknown":
+        normalized_sources = [{"name": "legacy-cache", "ts": int(cached_at)}]
+
+    return {
+        "owner": str(entry.get("owner") or ""),
+        "asn": str(entry.get("asn") or ""),
+        "as_name": str(entry.get("as_name") or ""),
+        "location": str(entry.get("location") or ""),
+        "ip_type": ip_type,
+        "quality": quality,
+        "ip_confidence": confidence,
+        "ip_reasons": reasons[:8],
+        "ip_sources": normalized_sources[:4],
+        "cached_at": cached_at,
+    }
+
+def _cache_entry_current(entry: dict[str, Any], now: float) -> bool:
+    if now - float(entry.get("cached_at", 0) or 0) >= IP_INFO_CACHE_TTL_SECONDS:
+        return False
+    return all(field in entry for field in ("ip_confidence", "ip_reasons", "ip_sources"))
+
+def _apply_ip_info(node: dict[str, Any], entry: dict[str, Any]) -> None:
+    normalized = _normalize_ip_info_entry(entry)
+    for field in IP_INFO_FIELDS:
+        value = normalized.get(field)
+        if isinstance(value, list):
+            node[field] = list(value)
+        else:
+            node[field] = value
+
+def _ip_from_node(node: dict[str, Any]) -> str:
+    return str(node.get("ip") or node.get("remote_host") or "").strip()
+
+def _source_marker(name: str, now: float) -> dict[str, Any]:
+    return {"name": name, "ts": int(now)}
+
+def _query_ip_api(ips: list[str], now: float) -> dict[str, dict[str, Any]]:
+    results: dict[str, dict[str, Any]] = {}
     chunk_size = 100
-    for i in range(0, len(ips_to_query), chunk_size):
-        chunk = ips_to_query[i : i + chunk_size]
+    for i in range(0, len(ips), chunk_size):
+        chunk = ips[i : i + chunk_size]
         payload = json.dumps(chunk).encode("utf-8")
         request = urllib.request.Request(
             "http://ip-api.com/batch?lang=zh-CN&fields=status,message,query,country,regionName,city,isp,org,as,asname,proxy,hosting,mobile",
             data=payload,
-            headers={"Content-Type": "application/json", "User-Agent": "vpngate-manager/2.2"},
+            headers={"Content-Type": "application/json", "User-Agent": "vpngate-manager/2.3"},
             method="POST",
         )
         try:
             with urllib.request.urlopen(request, timeout=15) as response:
                 data = json.loads(response.read().decode("utf-8", errors="replace"))
-                if not isinstance(data, list):
-                    continue
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    if item.get("status") != "success":
-                        continue
-                    query_ip = item.get("query")
-                    if not query_ip:
-                        continue
-
-                    ip_type = "residential"
-                    if item.get("mobile"):
-                        ip_type = "mobile"
-                    elif item.get("hosting") or item.get("proxy"):
-                        ip_type = "hosting"
-
-                    quality = "normal"
-                    if item.get("proxy"):
-                        quality = "proxy"
-                    elif item.get("hosting"):
-                        quality = "datacenter"
-                    elif item.get("mobile"):
-                        quality = "mobile"
-
-                    loc = " ".join(part for part in [item.get("country"), item.get("regionName"), item.get("city")] if part)
-
-                    new_entries[query_ip] = {
-                        "owner": item.get("org") or item.get("isp") or "",
-                        "asn": item.get("as") or "",
-                        "as_name": item.get("asname") or "",
-                        "location": loc,
-                        "ip_type": ip_type,
-                        "quality": quality,
-                        "cached_at": now,
-                    }
         except Exception as e:
-            print(f"[enrich_ip_info] Query failed: {e}", flush=True)
+            print(f"[enrich_ip_info] ip-api query failed: {e}", flush=True)
+            continue
+        if not isinstance(data, list):
+            continue
+        for item in data:
+            if not isinstance(item, dict) or item.get("status") != "success":
+                continue
+            query_ip = str(item.get("query") or "").strip()
+            if not query_ip:
+                continue
+            item["_source"] = _source_marker("ip-api", now)
+            results[query_ip] = item
+    return results
+
+def _extract_ipapi_is_items(data: Any) -> list[dict[str, Any]]:
+    if isinstance(data, list):
+        return [item for item in data if isinstance(item, dict)]
+    if not isinstance(data, dict) or data.get("error"):
+        return []
+    for key in ("data", "results", "ips"):
+        value = data.get(key)
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, dict)]
+        if isinstance(value, dict):
+            if value.get("ip"):
+                return [value]
+            return [item for item in value.values() if isinstance(item, dict) and item.get("ip")]
+    if data.get("ip"):
+        return [data]
+    items = []
+    for value in data.values():
+        if isinstance(value, dict) and value.get("ip"):
+            items.append(value)
+    return items
+
+def _query_ipapi_is(ips: list[str], now: float) -> dict[str, dict[str, Any]]:
+    results: dict[str, dict[str, Any]] = {}
+    chunk_size = 100
+    for i in range(0, len(ips), chunk_size):
+        chunk = ips[i : i + chunk_size]
+        payload = json.dumps({"ips": chunk}).encode("utf-8")
+        request = urllib.request.Request(
+            "https://api.ipapi.is",
+            data=payload,
+            headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "vpngate-manager/2.3"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                data = json.loads(response.read().decode("utf-8", errors="replace"))
+        except Exception as e:
+            print(f"[enrich_ip_info] ipapi.is query failed: {e}", flush=True)
+            continue
+        for item in _extract_ipapi_is_items(data):
+            query_ip = str(item.get("ip") or item.get("query") or "").strip()
+            if not query_ip:
+                continue
+            item["_source"] = _source_marker("ipapi.is", now)
+            results[query_ip] = item
+    return results
+
+def _ipapi_location(item: dict[str, Any]) -> str:
+    loc = item.get("location")
+    if not isinstance(loc, dict):
+        return ""
+    return " ".join(str(part).strip() for part in [loc.get("country"), loc.get("state"), loc.get("city")] if part)
+
+def _merge_ip_info(ip: str, ip_api_item: dict[str, Any] | None, ipapi_item: dict[str, Any] | None, now: float) -> dict[str, Any]:
+    ip_api_item = ip_api_item or {}
+    ipapi_item = ipapi_item or {}
+    reasons: list[str] = []
+    sources: list[dict[str, Any]] = []
+
+    if ip_api_item.get("_source"):
+        sources.append(ip_api_item["_source"])
+    if ipapi_item.get("_source"):
+        sources.append(ipapi_item["_source"])
+
+    company = ipapi_item.get("company") if isinstance(ipapi_item.get("company"), dict) else {}
+    asn_obj = ipapi_item.get("asn") if isinstance(ipapi_item.get("asn"), dict) else {}
+    company_type = str(company.get("type") or "").lower()
+    asn_type = str(asn_obj.get("type") or "").lower()
+
+    owner = _first_text(company.get("name"), asn_obj.get("org"), ip_api_item.get("org"), ip_api_item.get("isp"))
+    asn_num = asn_obj.get("asn")
+    asn_text = f"AS{asn_num}" if asn_num else ""
+    asn = _first_text(asn_text, ip_api_item.get("as"))
+    as_name = _first_text(asn_obj.get("org"), asn_obj.get("descr"), ip_api_item.get("asname"), owner)
+    location = _first_text(_ipapi_location(ipapi_item), " ".join(part for part in [ip_api_item.get("country"), ip_api_item.get("regionName"), ip_api_item.get("city")] if part))
+
+    ipapi_proxy = bool(ipapi_item.get("is_proxy") or ipapi_item.get("is_vpn") or ipapi_item.get("is_tor"))
+    ipapi_hosting = bool(ipapi_item.get("is_datacenter") or company_type == "hosting" or asn_type == "hosting")
+    ipapi_mobile = bool(ipapi_item.get("is_mobile"))
+    ipapi_isp = company_type == "isp" or asn_type == "isp"
+
+    proxy_flag = bool(ip_api_item.get("proxy") or ipapi_proxy)
+    hosting_flag = bool(ip_api_item.get("hosting") or ipapi_hosting)
+    mobile_flag = bool(ip_api_item.get("mobile") or ipapi_mobile)
+    residential_signal = ipapi_isp
+
+    if ip_api_item.get("proxy"):
+        reasons.append("ip-api:proxy")
+    if ip_api_item.get("hosting"):
+        reasons.append("ip-api:hosting")
+    if ip_api_item.get("mobile"):
+        reasons.append("ip-api:mobile")
+    if ipapi_item.get("is_proxy"):
+        reasons.append("ipapi.is:proxy")
+    if ipapi_item.get("is_vpn"):
+        reasons.append("ipapi.is:vpn")
+    if ipapi_item.get("is_tor"):
+        reasons.append("ipapi.is:tor")
+    if ipapi_item.get("is_datacenter"):
+        reasons.append("ipapi.is:datacenter")
+    if ipapi_item.get("is_mobile"):
+        reasons.append("ipapi.is:mobile")
+    if company_type:
+        reasons.append(f"ipapi.is:company.type={company_type}")
+    if asn_type:
+        reasons.append(f"ipapi.is:asn.type={asn_type}")
+
+    heuristic_text = " ".join(str(part) for part in [owner, as_name, asn, company.get("domain"), company.get("netname")] if part)
+    keyword = _contains_any(heuristic_text, CLOUD_KEYWORDS)
+    if keyword:
+        hosting_flag = True
+        reasons.append(f"heuristic:cloud_keyword={keyword}")
+    keyword = _contains_any(heuristic_text, MOBILE_KEYWORDS)
+    if keyword:
+        mobile_flag = True
+        reasons.append(f"heuristic:mobile_keyword={keyword}")
+    keyword = _contains_any(heuristic_text, RESIDENTIAL_KEYWORDS)
+    if keyword:
+        residential_signal = True
+        reasons.append(f"heuristic:isp_keyword={keyword}")
+
+    if proxy_flag:
+        ip_type = "hosting"
+        quality = "proxy"
+        confidence = 94 if hosting_flag else 90
+    elif hosting_flag:
+        ip_type = "hosting"
+        quality = "datacenter"
+        confidence = 88
+    elif mobile_flag:
+        ip_type = "mobile"
+        quality = "mobile"
+        confidence = 84
+    elif residential_signal:
+        ip_type = "residential"
+        quality = "normal"
+        confidence = 74
+    elif ip_api_item or ipapi_item:
+        ip_type = "residential"
+        quality = "normal"
+        confidence = 56
+        reasons.append("sources:no-risk-flags")
+    else:
+        ip_type = "unknown"
+        quality = "unknown"
+        confidence = 25
+        reasons.append("sources:unavailable")
+
+    return {
+        "owner": owner,
+        "asn": asn,
+        "as_name": as_name,
+        "location": location,
+        "ip_type": ip_type,
+        "quality": quality,
+        "ip_confidence": max(0, min(100, confidence)),
+        "ip_reasons": _dedupe(reasons)[:8],
+        "ip_sources": sources[:4],
+        "cached_at": now,
+    }
+
+def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
+    with ip_cache_lock:
+        cache = load_ip_cache()
+
+    ips_to_query: list[str] = []
+    fallback_entries: dict[str, dict[str, Any]] = {}
+    now = time.time()
+
+    for node in nodes:
+        ip = _ip_from_node(node)
+        if not ip:
+            continue
+        cached = cache.get(ip) if isinstance(cache.get(ip), dict) else None
+        if cached and _cache_entry_current(cached, now):
+            _apply_ip_info(node, cached)
+        else:
+            if ip not in ips_to_query:
+                ips_to_query.append(ip)
+            if cached:
+                fallback_entries[ip] = _normalize_ip_info_entry(cached, now)
+
+    if not ips_to_query:
+        return
+
+    ip_api_results = _query_ip_api(ips_to_query, now)
+    ipapi_is_results = _query_ipapi_is(ips_to_query, now)
+
+    new_entries: dict[str, dict[str, Any]] = {}
+    for ip in ips_to_query:
+        if ip in ip_api_results or ip in ipapi_is_results:
+            new_entries[ip] = _merge_ip_info(ip, ip_api_results.get(ip), ipapi_is_results.get(ip), now)
+        elif ip in fallback_entries:
+            new_entries[ip] = fallback_entries[ip]
 
     if not new_entries:
         return
 
-    # 3. Save cache thread-safely (reload & update to avoid overwrite of concurrent queries)
     with ip_cache_lock:
         cache = load_ip_cache()
         cache.update(new_entries)
         save_ip_cache(cache)
 
-    # 4. Enrich nodes with newly queried info
     for node in nodes:
-        ip = node.get("ip") or node.get("remote_host")
+        ip = _ip_from_node(node)
         if ip in new_entries:
-            cached = new_entries[ip]
-            node["owner"] = cached.get("owner", "")
-            node["asn"] = cached.get("asn", "")
-            node["as_name"] = cached.get("as_name", "")
-            node["location"] = cached.get("location", "")
-            node["ip_type"] = cached.get("ip_type", "")
-            node["quality"] = cached.get("quality", "")
+            _apply_ip_info(node, new_entries[ip])
+
+def lookup_ip_info(ip: str) -> dict[str, Any]:
+    node = {"ip": ip}
+    enrich_ip_info([node])
+    return {field: node.get(field) for field in IP_INFO_FIELDS if field in node}
 
 
 def diagnose_api_failure(api_url: str = "https://www.vpngate.net/api/iphone/") -> tuple[int, str]:
